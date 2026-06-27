@@ -1,0 +1,426 @@
+// Camera-First — Prisma schema (Phase 0 baseline).
+//
+// Mirrors the locked 16-table DDL: identity, content, social graph,
+// discovery, and system tables. Design invariants encoded here:
+//   • Clerk owns all credentials — no password_hash is ever stored.
+//   • Pure join tables use composite primary keys.
+//   • post_media carries per-media capture coordinates + timestamps so a
+//     clubbed post can contain captures from different places/times.
+//   • Three-tier counters: join tables are truth; the *_count columns below
+//     are the durable Postgres fallback; Redis INCR/DECR is the fast read layer.
+//   • Hard deletes for likes; soft-delete (deleted_at) only for accounts.
+//   • Media `source` is constrained to the in-app camera (enforced by a CHECK
+//     in prisma/sql/01_constraints.sql — see raw SQL supplements).
+//
+// CHECK constraints and partial indexes that Prisma cannot express natively
+// live in prisma/sql/*.sql and are applied as a migration supplement.
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Enums (string values match @camerafirst/shared-types exactly)
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum AccountStatus {
+  active
+  soft_deleted
+  suspended
+}
+
+enum AccountPrivacy {
+  public
+  private
+}
+
+enum MediaKind {
+  image
+  video
+}
+
+enum MediaStatus {
+  pending
+  processing
+  ready
+  failed
+}
+
+enum CaptureSource {
+  in_app_camera
+}
+
+enum PostStatus {
+  published
+  removed
+}
+
+enum FollowStatus {
+  pending
+  accepted
+}
+
+enum NotificationType {
+  like
+  comment
+  follow
+  follow_request
+  mention
+}
+
+enum ReportReason {
+  spam
+  harassment
+  not_camera_original
+  nudity
+  violence
+  other
+}
+
+enum ReportStatus {
+  open
+  reviewing
+  actioned
+  dismissed
+}
+
+enum DevicePlatform {
+  ios
+  android
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 1. Identity & system
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// (1) User account. Clerk is the identity provider; we store only the Clerk
+/// user id and profile data — never credentials. Soft-delete via deletedAt.
+model User {
+  id          String         @id @default(uuid()) @db.Uuid
+  clerkUserId String         @unique @map("clerk_user_id")
+  username    String         @unique @db.Citext
+  displayName String?        @map("display_name")
+  bio         String?        @db.VarChar(150)
+  avatarUrl   String?        @map("avatar_url")
+  privacy     AccountPrivacy @default(public)
+  status      AccountStatus  @default(active)
+
+  // Durable counter columns (tier 2). Truth = join tables; fast = Redis.
+  postsCount     Int @default(0) @map("posts_count")
+  followersCount Int @default(0) @map("followers_count")
+  followingCount Int @default(0) @map("following_count")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  // Relations
+  media               Media[]
+  drafts              Draft[]
+  posts               Post[]
+  likes               Like[]
+  comments            Comment[]
+  devices             Device[]
+  phoneRegistration   PhoneRegistration?
+  invitesSent         Invite[]            @relation("InviteInviter")
+  invitesRedeemed     Invite[]            @relation("InviteRedeemer")
+  following           Follow[]            @relation("FollowFollower")
+  followers           Follow[]            @relation("FollowFollowee")
+  blocksMade          Block[]             @relation("BlockBlocker")
+  blocksReceived      Block[]             @relation("BlockBlocked")
+  notifications       Notification[]      @relation("NotificationRecipient")
+  notificationsActed  Notification[]      @relation("NotificationActor")
+  reportsFiled        Report[]            @relation("ReportReporter")
+
+  @@index([status])
+  @@map("users")
+}
+
+/// (2) Phone registration ledger. Enforces one phone number = one account.
+/// The number is permanently "spent" after soft-delete (consumedAt set, userId
+/// detached) so it can never re-register. Only a salted hash is stored.
+model PhoneRegistration {
+  id         String    @id @default(uuid()) @db.Uuid
+  phoneHash  String    @unique @map("phone_hash")
+  userId     String?   @unique @map("user_id") @db.Uuid
+  consumedAt DateTime? @map("consumed_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@map("phone_registrations")
+}
+
+/// (3) Push-notification device token (Firebase FCM).
+model Device {
+  id        String         @id @default(uuid()) @db.Uuid
+  userId    String         @map("user_id") @db.Uuid
+  platform  DevicePlatform
+  pushToken String         @map("push_token")
+  lastSeenAt DateTime      @default(now()) @map("last_seen_at")
+  createdAt DateTime       @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, pushToken])
+  @@index([userId])
+  @@map("devices")
+}
+
+/// (4) Invite codes for the invite-only campus launch.
+model Invite {
+  id         String    @id @default(uuid()) @db.Uuid
+  code       String    @unique
+  inviterId  String    @map("inviter_id") @db.Uuid
+  redeemerId String?   @unique @map("redeemer_id") @db.Uuid
+  redeemedAt DateTime? @map("redeemed_at")
+  expiresAt  DateTime? @map("expires_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  inviter  User  @relation("InviteInviter", fields: [inviterId], references: [id], onDelete: Cascade)
+  redeemer User? @relation("InviteRedeemer", fields: [redeemerId], references: [id], onDelete: SetNull)
+
+  @@index([inviterId])
+  @@map("invites")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2. Content
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// (5) Canonical media object. Bytes live in S3; this row tracks lifecycle and
+/// technical metadata. Backend (Lambda + sharp/ffprobe) is the only canonical
+/// writer of width/height/durationMs/status. `source` is camera-only.
+model Media {
+  id         String        @id @default(uuid()) @db.Uuid
+  ownerId    String        @map("owner_id") @db.Uuid
+  kind       MediaKind
+  status     MediaStatus   @default(pending)
+  source     CaptureSource @default(in_app_camera)
+
+  // S3 placement. Draft objects live in the drafts bucket; on publish the
+  // object is CopyObject'd to the posts bucket (DB-first publish flow).
+  s3Bucket String @map("s3_bucket")
+  s3Key    String @map("s3_key")
+
+  // Technical metadata — written canonically by the backend extractor.
+  width      Int?
+  height     Int?
+  durationMs Int? @map("duration_ms")
+  byteSize   Int? @map("byte_size")
+  contentType String? @map("content_type")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  owner       User         @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  draftMedia  DraftMedia[]
+  postMedia   PostMedia[]
+
+  @@index([ownerId])
+  @@index([status])
+  @@map("media")
+}
+
+/// (6) Draft — a strict media tray with NO caption field (by design). Expires
+/// at 35 days (BullMQ); S3 objects cleaned at 36 days via lifecycle rules.
+model Draft {
+  id        String   @id @default(uuid()) @db.Uuid
+  ownerId   String   @map("owner_id") @db.Uuid
+  expiresAt DateTime @map("expires_at")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  owner User         @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  items DraftMedia[]
+
+  @@index([ownerId])
+  @@index([expiresAt])
+  @@map("drafts")
+}
+
+/// (7) Draft ⇄ Media ordered attachment. Pure join table → composite PK.
+model DraftMedia {
+  draftId  String @map("draft_id") @db.Uuid
+  mediaId  String @map("media_id") @db.Uuid
+  position Int
+
+  draft Draft @relation(fields: [draftId], references: [id], onDelete: Cascade)
+  media Media @relation(fields: [mediaId], references: [id], onDelete: Cascade)
+
+  @@id([draftId, mediaId])
+  @@unique([draftId, position])
+  @@index([mediaId])
+  @@map("draft_media")
+}
+
+/// (8) Published post. Caption is editable anytime; editedAt indicates a change.
+/// likeCount/commentCount are the durable counter fallback (tier 2).
+model Post {
+  id          String     @id @default(uuid()) @db.Uuid
+  authorId    String     @map("author_id") @db.Uuid
+  status      PostStatus @default(published)
+  caption     String?    @db.VarChar(2200)
+  editedAt    DateTime?  @map("edited_at")
+
+  likeCount    Int @default(0) @map("like_count")
+  commentCount Int @default(0) @map("comment_count")
+
+  publishedAt DateTime @default(now()) @map("published_at")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  author   User        @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  media    PostMedia[]
+  likes    Like[]
+  comments Comment[]
+
+  @@index([authorId, publishedAt(sort: Desc)])
+  @@map("posts")
+}
+
+/// (9) Post ⇄ Media ordered attachment. Pure join table → composite PK.
+/// Carries per-media capture coordinates + timestamp so a clubbed post can mix
+/// captures from different locations/times.
+model PostMedia {
+  postId     String   @map("post_id") @db.Uuid
+  mediaId    String   @map("media_id") @db.Uuid
+  position   Int
+  captureLat Float?   @map("capture_lat")
+  captureLng Float?   @map("capture_lng")
+  capturedAt DateTime? @map("captured_at")
+
+  post  Post  @relation(fields: [postId], references: [id], onDelete: Cascade)
+  media Media @relation(fields: [mediaId], references: [id], onDelete: Restrict)
+
+  @@id([postId, mediaId])
+  @@unique([postId, position])
+  @@index([mediaId])
+  @@map("post_media")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 3. Social graph & engagement
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// (10) Directed follow edge. `pending` gates private accounts; `accepted` is a
+/// live follow. Pure join table → composite PK.
+model Follow {
+  followerId String       @map("follower_id") @db.Uuid
+  followeeId String       @map("followee_id") @db.Uuid
+  status     FollowStatus @default(accepted)
+  createdAt  DateTime     @default(now()) @map("created_at")
+
+  follower User @relation("FollowFollower", fields: [followerId], references: [id], onDelete: Cascade)
+  followee User @relation("FollowFollowee", fields: [followeeId], references: [id], onDelete: Cascade)
+
+  @@id([followerId, followeeId])
+  @@index([followeeId, status])
+  @@map("follows")
+}
+
+/// (11) Like. Hard-deleted on unlike. Pure join table → composite PK.
+model Like {
+  userId    String   @map("user_id") @db.Uuid
+  postId    String   @map("post_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@id([userId, postId])
+  @@index([postId])
+  @@map("likes")
+}
+
+/// (12) Comment on a post. Editable; editedAt marks a change.
+model Comment {
+  id        String    @id @default(uuid()) @db.Uuid
+  postId    String    @map("post_id") @db.Uuid
+  authorId  String    @map("author_id") @db.Uuid
+  body      String    @db.VarChar(1000)
+  editedAt  DateTime? @map("edited_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  post   Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+  author User @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@index([postId, createdAt(sort: Desc)])
+  @@map("comments")
+}
+
+/// (13) Block edge. Pure join table → composite PK.
+model Block {
+  blockerId String   @map("blocker_id") @db.Uuid
+  blockedId String   @map("blocked_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  blocker User @relation("BlockBlocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("BlockBlocked", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId])
+  @@index([blockedId])
+  @@map("blocks")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 4. Discovery & system
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// (14) Activity-feed notification.
+model Notification {
+  id          String           @id @default(uuid()) @db.Uuid
+  recipientId String           @map("recipient_id") @db.Uuid
+  actorId     String           @map("actor_id") @db.Uuid
+  type        NotificationType
+  postId      String?          @map("post_id") @db.Uuid
+  read        Boolean          @default(false)
+  createdAt   DateTime         @default(now()) @map("created_at")
+
+  recipient User @relation("NotificationRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+  actor     User @relation("NotificationActor", fields: [actorId], references: [id], onDelete: Cascade)
+
+  @@index([recipientId, read, createdAt(sort: Desc)])
+  @@map("notifications")
+}
+
+/// (15) Moderation report against a post or account.
+model Report {
+  id             String       @id @default(uuid()) @db.Uuid
+  reporterId     String       @map("reporter_id") @db.Uuid
+  targetPostId   String?      @map("target_post_id") @db.Uuid
+  targetUserId   String?      @map("target_user_id") @db.Uuid
+  reason         ReportReason
+  status         ReportStatus @default(open)
+  note           String?      @db.VarChar(500)
+  createdAt      DateTime     @default(now()) @map("created_at")
+
+  reporter User @relation("ReportReporter", fields: [reporterId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@map("reports")
+}
+
+/// (16) Story-style platform ad. Injected into the feed and always labeled "Ad".
+model Ad {
+  id             String   @id @default(uuid()) @db.Uuid
+  advertiserName String   @map("advertiser_name")
+  mediaUrl       String   @map("media_url")
+  thumbnailUrl   String?  @map("thumbnail_url")
+  ctaLabel       String?  @map("cta_label")
+  ctaUrl         String?  @map("cta_url")
+  active         Boolean  @default(true)
+  startsAt       DateTime @default(now()) @map("starts_at")
+  endsAt         DateTime? @map("ends_at")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@index([active, startsAt])
+  @@map("ads")
+}
