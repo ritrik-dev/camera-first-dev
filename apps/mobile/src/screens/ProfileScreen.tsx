@@ -1,9 +1,11 @@
 /**
  * ProfileScreen — the signed-in user's profile. Stubbed counts + grid until
- * GET /v1/users/me and the post grid are wired.
+ * GET /v1/users/me and the post grid are wired. Identity and sign-out come
+ * from Clerk.
  */
 import { StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useAuth, useUser } from '@clerk/expo';
 import { Button, Typography, useTheme } from '@camerafirst/ui';
 
 function Stat({ label, value }: { label: string; value: number }) {
@@ -20,6 +22,14 @@ function Stat({ label, value }: { label: string; value: number }) {
 export function ProfileScreen() {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
+  const { signOut } = useAuth();
+  const { user } = useUser();
+
+  const handle =
+    user?.username ??
+    user?.primaryPhoneNumber?.phoneNumber ??
+    user?.primaryEmailAddress?.emailAddress ??
+    'you';
 
   return (
     <View style={[styles.fill, { backgroundColor: theme.colors.background, paddingTop: insets.top }]}>
@@ -32,11 +42,18 @@ export function ProfileScreen() {
         </View>
       </View>
       <View style={styles.body}>
-        <Typography variant="bodyStrong">@username</Typography>
+        <Typography variant="bodyStrong">{handle}</Typography>
         <Typography variant="body" color="textSecondary">
           Bio goes here.
         </Typography>
         <Button label="Edit profile" variant="secondary" fullWidth style={{ marginTop: 16 }} />
+        <Button
+          label="Sign out"
+          variant="danger"
+          fullWidth
+          style={{ marginTop: 8 }}
+          onPress={() => signOut()}
+        />
       </View>
     </View>
   );

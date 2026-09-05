@@ -6,7 +6,7 @@
  * GPS coordinates + timestamp, and is pushed onto the draft tray. This screen
  * is the product's identity expressed in code.
  */
-import { useCallback, useRef } from 'react';
+import { useCallback } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
@@ -14,6 +14,7 @@ import {
   useCameraDevice,
   useCameraPermission,
   useMicrophonePermission,
+  usePhotoOutput,
 } from 'react-native-vision-camera';
 import * as Location from 'expo-location';
 import { useNavigation } from '@react-navigation/native';
@@ -25,7 +26,7 @@ export function CameraScreen() {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<any>();
-  const cameraRef = useRef<Camera>(null);
+  const photoOutput = usePhotoOutput();
 
   const device = useCameraDevice('back');
   const { hasPermission: hasCamera, requestPermission: requestCamera } = useCameraPermission();
@@ -51,16 +52,16 @@ export function CameraScreen() {
   }, []);
 
   const onCapturePhoto = useCallback(async () => {
-    if (!cameraRef.current || !canAddMore()) return;
-    const photo = await cameraRef.current.takePhoto({ flash: 'auto' });
+    if (!canAddMore()) return;
+    const photo = await photoOutput.capturePhotoToFile({ flashMode: 'auto' }, {});
     const coordinates = await tagCoordinates();
     addCapture({
-      localUri: `file://${photo.path}`,
+      localUri: `file://${photo.filePath}`,
       kind: MediaKind.Image,
       capturedAt: new Date().toISOString(),
       coordinates,
     });
-  }, [addCapture, canAddMore, tagCoordinates]);
+  }, [addCapture, canAddMore, photoOutput, tagCoordinates]);
 
   // Permission gate
   if (!hasCamera || !hasMic) {
@@ -94,7 +95,7 @@ export function CameraScreen() {
 
   return (
     <View style={styles.fill}>
-      <Camera ref={cameraRef} style={StyleSheet.absoluteFill} device={device} isActive photo video />
+      <Camera style={StyleSheet.absoluteFill} device={device} isActive outputs={[photoOutput]} />
 
       {/* Top bar */}
       <View style={[styles.topBar, { paddingTop: insets.top + 8 }]}>

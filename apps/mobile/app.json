@@ -6,7 +6,6 @@
     "version": "0.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
-    "newArchEnabled": true,
     "ios": {
       "supportsTablet": false,
       "bundleIdentifier": "com.camerafirst.app",
@@ -28,14 +27,7 @@
     "plugins": [
       "expo-dev-client",
       "expo-location",
-      [
-        "react-native-vision-camera",
-        {
-          "cameraPermissionText": "Camera-First needs the camera so you can capture posts in-app.",
-          "enableMicrophonePermission": true,
-          "enableLocation": true
-        }
-      ]
+      "expo-secure-store"
     ],
     "extra": {
       "apiBaseUrl": "http://localhost:4000"
